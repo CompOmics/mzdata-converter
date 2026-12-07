@@ -1,6 +1,6 @@
 # mzdata-converter
 
-Bruker and Thermo raw file to mzML converter built with [mzdata](https://github.com/mobiusklein/mzdata).
+Bruker and Thermo raw file to mzML and [mzPeak](https://github.com/HUPO-PSI/mzPeak) converter built with [mzdata](https://github.com/mobiusklein/mzdata).
 
 ## Supported Formats
 
@@ -33,6 +33,9 @@ mzdata-converter *.RAW *.d
 
 # Custom output directory
 mzdata-converter -o output/ *.RAW
+
+# Write both sample.mzML and sample.mzpeak
+mzdata-converter --format both sample.RAW
 ```
 
 ### Options
@@ -43,11 +46,13 @@ mzdata-converter -o output/ *.RAW
 | `-j, --jobs` | Concurrent files (default: all) |
 | `--no-peak-picking` | Disable centroiding |
 | `--sn-threshold` | S/N threshold for peak picking (default: 1.0) |
-| `--no-compression` | Disable zlib compression |
+| `--no-compression` | Disable zlib compression (mzML only) |
+| `--format` | `mzml` (default), `mzpeak`, or `both` |
 
 ### Defaults
 
 - Indexed mzML output with zlib compression
+- mzPeak output (`--format mzpeak|both`) is written with Zstd compression by the HUPO-PSI [`mzpeak_prototyping`](https://github.com/HUPO-PSI/mzPeak) writer; its draft format may still change
 - Thermo: native vendor centroiding (through the [`thermorawfilereader`](https://docs.rs/crate/thermorawfilereader/) crate)
 - Bruker: native SDK centroiding (bundled `timsdata.dll`/`libtimsdata.so`)
 - Other formats: mzsignal peak picker
@@ -68,6 +73,7 @@ Multi-file workloads benefit from concurrent processing.
 Built on the following projects:
 
 - [mzdata](https://github.com/mobiusklein/mzdata) — Rust mass spectrometry I/O library by Joshua Klein
+- [mzPeak](https://github.com/HUPO-PSI/mzPeak) — HUPO-PSI Parquet-based spectrum format and reference writer
 - [thermorawfilereader](https://github.com/mobiusklein/thermorawfilereader.rs) — Rust bindings for Thermo's RawFileReader
 - [timsrust](https://github.com/MannLabs/timsrust) — Pure Rust Bruker TDF reader (fallback when SDK is unavailable)
 - [Bruker TDF-SDK](https://github.com/bruker-daltonics) — Native centroiding library for timsTOF data

@@ -206,3 +206,87 @@ fn test_multiple_files() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.code().is_some(), "Process crashed: {stderr}");
 }
+
+/// Assert that an mzPeak file holds the same centroided spectra as its sibling mzML, and that
+/// every MS2 precursor references the preceding MS1 spectrum.
+fn assert_mzpeak_matches_mzml(mzml: &Path, mzpeak: &Path) {
+    use mzdata::prelude::*;
+    use mzdata::spectrum::SignalContinuity;
+
+    let mzml: Vec<_> = mzdata::MZReader::open_path(mzml).unwrap().collect();
+    let mut mzpeak = mzpeak_prototyping::MzPeakReader::new(mzpeak).unwrap();
+    mzpeak.set_prefer_spectra_peaks(mzpeak_prototyping::reader::SignalLoadingPreference::Centroids);
+    assert!(!mzml.is_empty());
+    assert_eq!(mzml.len(), mzpeak.len());
+
+    let mut last_ms1 = None;
+    for (i, a) in mzml.iter().enumerate() {
+        let b = mzpeak.get_spectrum(i).unwrap();
+        assert_eq!(a.id(), b.id());
+        assert_eq!(a.ms_level(), b.ms_level());
+        assert_eq!(b.signal_continuity(), SignalContinuity::Centroid);
+        let (pa, pb) = (a.peaks(), b.peaks());
+        assert_eq!(pa.len(), pb.len(), "peak count of {}", a.id());
+        assert_eq!(pa.mz_range(), pb.mz_range());
+        assert_eq!(pa.base_peak(), pb.base_peak());
+        assert_eq!(pa.tic(), pb.tic());
+        if a.ms_level() == 1 {
+            last_ms1 = Some(a.id().to_string());
+            continue;
+        }
+        let (pa, pb) = (a.precursor().unwrap(), b.precursor().unwrap());
+        assert_eq!(pa.precursor_id, last_ms1, "spectrumRef of {}", a.id());
+        assert_eq!(pa.precursor_id, pb.precursor_id);
+        assert_eq!(pa.ion().map(|i| i.mz), pb.ion().map(|i| i.mz));
+    }
+}
+
+#[test]
+fn test_thermo_raw_mzpeak_matches_mzml() {
+    let input = Path::new("tests/data/small.RAW");
+    if !input.exists() {
+        eprintln!("Skipping test: {} not found", input.display());
+        return;
+    }
+
+    let output_dir = tempfile::tempdir().unwrap();
+    let result = mzdata_converter()
+        .arg(input)
+        .args(["--format", "both", "-o"])
+        .arg(output_dir.path())
+        .output()
+        .expect("Failed to run mzdata-converter");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    if stderr.contains("FileLoadException") || stderr.contains("dependent libraries is missing") {
+        eprintln!("Skipping: Thermo .NET runtime not functional on this platform");
+        return;
+    }
+    assert!(result.status.success(), "Conversion failed: {stderr}");
+
+    assert_mzpeak_matches_mzml(
+        &output_dir.path().join("small.mzML"),
+        &output_dir.path().join("small.mzpeak"),
+    );
+}
+
+#[test]
+fn test_dda_bruker_mzpeak_matches_mzml() {
+    let Some(input) = ensure_extracted("tests/data/200ngHeLaPASEF_1min.d.tar.gz") else {
+        return;
+    };
+
+    let output_dir = tempfile::tempdir().unwrap();
+    let result = mzdata_converter()
+        .arg(&input)
+        .args(["--format", "both", "-o"])
+        .arg(output_dir.path())
+        .output()
+        .expect("Failed to run mzdata-converter");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "Conversion failed: {stderr}");
+
+    assert_mzpeak_matches_mzml(
+        &output_dir.path().join("200ngHeLaPASEF_1min.mzML"),
+        &output_dir.path().join("200ngHeLaPASEF_1min.mzpeak"),
+    );
+}

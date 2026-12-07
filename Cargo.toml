@@ -9,7 +9,10 @@ lto = "thin"
 codegen-units = 1
 
 [dependencies]
-mzdata = { version = "0.63", default-features = false, features = ["mzml", "thermo", "bruker_tdf", "parallelism", "nalgebra", "zlib-rs", "mgf"] }
+mzdata = { version = "0.68", default-features = false, features = ["mzml", "thermo", "bruker_tdf", "parallelism", "nalgebra", "zlib-rs", "mgf"] }
+mzpeak_prototyping = { git = "https://github.com/HUPO-PSI/mzPeak", rev = "f8cdbd942d525ffbaf0e8b60338133922e2ef340", default-features = false }
+# mzdata pins thermorawfilereader =0.8.0; newer sys crates bundle an incompatible .NET reader (garbage precursors)
+dotnetrawfilereader-sys = { version = "=0.8.0", default-features = false }
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
 indicatif = "0.17"

@@ -19,12 +19,13 @@ use mzdata::io::mzml::MzMLWriterType;
 use mzdata::prelude::*;
 use mzdata::spectrum::MultiLayerSpectrum;
 use mzdata::spectrum::bindata::BinaryCompressionType;
+use mzpeak_prototyping::writer::MzPeakWriter;
 use rayon::prelude::*;
 
 const BATCH_SIZE: usize = 128;
 const WRITER_BUF_SIZE: usize = 1024 * 1024;
 
-/// Convert mass spectrometry raw files to indexed mzML.
+/// Convert mass spectrometry raw files to indexed mzML and/or mzPeak.
 ///
 /// Supports Thermo RAW, Bruker TDF, mzML, and MGF input formats.
 /// By default, profile spectra are centroided and output is zlib-compressed.
@@ -53,9 +54,20 @@ struct Cli {
     #[arg(long, default_value_t = 1.0)]
     sn_threshold: f32,
 
-    /// Disable zlib compression of binary data arrays
+    /// Disable zlib compression of binary data arrays (mzML only)
     #[arg(long)]
     no_compression: bool,
+
+    /// Output format(s)
+    #[arg(long, value_enum, default_value_t = Format::Mzml)]
+    format: Format,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Format {
+    Mzml,
+    Mzpeak,
+    Both,
 }
 
 /// Expand glob patterns and collect unique file paths.
@@ -88,6 +100,86 @@ fn output_path_for(input: &Path, output_dir: Option<&Path>) -> PathBuf {
     match output_dir {
         Some(dir) => dir.join(filename),
         None => input.with_file_name(filename),
+    }
+}
+
+/// mzML and/or mzPeak writers fed with the same spectra.
+struct Writers {
+    mzml: Option<MzMLWriterType<BufWriter<fs::File>>>,
+    mzpeak: Option<MzPeakWriter<fs::File>>,
+}
+
+impl Writers {
+    /// Open the writers selected by `format`; `output` is the mzML path, mzPeak goes next to it.
+    /// With a `reader`, file metadata is copied and the mzPeak array schema is sampled from it.
+    fn create(
+        output: &Path,
+        format: Format,
+        compression: BinaryCompressionType,
+        total: u64,
+        mut reader: Option<&mut MZReader<fs::File>>,
+    ) -> Result<Self> {
+        let create = |path: &Path| {
+            fs::File::create(path).with_context(|| format!("Failed to create: {}", path.display()))
+        };
+
+        let mzml = if format != Format::Mzpeak {
+            let fh = BufWriter::with_capacity(WRITER_BUF_SIZE, create(output)?);
+            let mut writer = MzMLWriterType::new_with_index_and_compression(fh, true, compression);
+            if let Some(reader) = reader.as_deref() {
+                writer.copy_metadata_from(reader);
+                // Remove instrument configurations with unknown components that cause the writer to panic
+                for ic in writer.instrument_configurations.values_mut() {
+                    ic.components
+                        .retain(|c| c.component_type != mzdata::meta::ComponentType::Unknown);
+                }
+                writer
+                    .instrument_configurations
+                    .retain(|_, ic| !ic.components.is_empty());
+            }
+            writer.set_spectrum_count(total);
+            Some(writer)
+        } else {
+            None
+        };
+
+        let mzpeak = if format != Format::Mzml {
+            let mut builder = MzPeakWriter::<fs::File>::builder();
+            if let Some(reader) = reader.as_deref_mut() {
+                builder = builder
+                    .sample_array_types_from_spectrum_source(reader)
+                    .sample_array_types_for_peaks_from_spectrum_source(reader);
+            }
+            let mut writer = builder.build(create(&output.with_extension("mzpeak"))?, true);
+            if let Some(reader) = reader.as_deref() {
+                writer.copy_metadata_from(reader);
+            }
+            Some(writer)
+        } else {
+            None
+        };
+
+        Ok(Self { mzml, mzpeak })
+    }
+
+    fn write_owned(&mut self, spectrum: MultiLayerSpectrum) -> Result<()> {
+        if let Some(writer) = self.mzpeak.as_mut() {
+            writer.write_spectrum(&spectrum)?;
+        }
+        if let Some(writer) = self.mzml.as_mut() {
+            writer.write_owned(spectrum)?;
+        }
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<()> {
+        if let Some(mut writer) = self.mzml.take() {
+            writer.close()?;
+        }
+        if let Some(mut writer) = self.mzpeak.take() {
+            writer.finish()?;
+        }
+        Ok(())
     }
 }
 
@@ -157,16 +249,18 @@ fn build_spectrum(params: BrukerSpectrumParams) -> MultiLayerSpectrum {
         .collect();
 
     let mut arrays = mzdata::spectrum::bindata::BinaryArrayMap::new();
-    arrays.add(BinDataArray::wrap(
-        &ArrayType::MZArray,
-        BinaryDataArrayType::Float64,
-        mz_bytes,
-    ));
-    arrays.add(BinDataArray::wrap(
+    // Units must be set: mzPeak only maps arrays matching its m/z and intensity columns (incl. unit)
+    let mut mz_array =
+        BinDataArray::wrap(&ArrayType::MZArray, BinaryDataArrayType::Float64, mz_bytes);
+    mz_array.unit = mzdata::params::Unit::MZ;
+    arrays.add(mz_array);
+    let mut int_array = BinDataArray::wrap(
         &ArrayType::IntensityArray,
         BinaryDataArrayType::Float32,
         int_bytes,
-    ));
+    );
+    int_array.unit = mzdata::params::Unit::DetectorCounts;
+    arrays.add(int_array);
 
     // Compute TIC and base peak from arrays
     let tic: f64 = params.intensities.iter().map(|&v| v as f64).sum();
@@ -245,6 +339,7 @@ fn build_spectrum(params: BrukerSpectrumParams) -> MultiLayerSpectrum {
 fn convert_bruker_sdk(
     input: &Path,
     output: &Path,
+    format: Format,
     compression: BinaryCompressionType,
     pb: &ProgressBar,
     sdk_path: &Path,
@@ -282,18 +377,10 @@ fn convert_bruker_sdk(
     let total = (ms1_count + precursors.len() + dia_spectrum_count) as u64;
     pb.set_length(total);
 
-    let fh = BufWriter::with_capacity(
-        WRITER_BUF_SIZE,
-        fs::File::create(output)
-            .with_context(|| format!("Failed to create: {}", output.display()))?,
-    );
-    let mut writer = MzMLWriterType::new_with_index_and_compression(fh, true, compression);
-
     // Note: we don't populate source file or instrument metadata here because
     // MzMLWriterType panics on empty InstrumentConfiguration components.
     // The mzdata writer handles basic metadata automatically.
-
-    writer.set_spectrum_count(total);
+    let mut writer = Writers::create(output, format, compression, total, None)?;
 
     let mz_range = Some((metadata.mz_acq_range_lower, metadata.mz_acq_range_upper));
     let mut spectrum_index: usize = 0;
@@ -486,12 +573,13 @@ fn convert_bruker_sdk(
     Ok(spectrum_index as u64)
 }
 
-/// Convert a single file from its source format to indexed mzML.
+/// Convert a single file from its source format to indexed mzML and/or mzPeak.
 fn convert_file(
     input: &Path,
     output: &Path,
     do_peak_picking: bool,
     sn_threshold: f32,
+    format: Format,
     compression: BinaryCompressionType,
     pb: &ProgressBar,
 ) -> Result<u64> {
@@ -506,7 +594,7 @@ fn convert_file(
             };
             PathBuf::from(name)
         });
-        match convert_bruker_sdk(input, output, compression, pb, &sdk_path) {
+        match convert_bruker_sdk(input, output, format, compression, pb, &sdk_path) {
             Ok(total) => return Ok(total),
             Err(e) => {
                 info!("Bruker SDK not available ({e:#}), falling back to timsrust");
@@ -524,28 +612,7 @@ fn convert_file(
     let total = reader.len() as u64;
     pb.set_length(total);
 
-    // mzdata bug workaround: thermorawfilereader stores the parent MS1's 1-based Thermo scan
-    // number in PrecursorT::parent_index, but make_native_id() adds 1 treating it as 0-based.
-    // Result: every MS2 spectrumRef points to its own scan instead of its parent MS1.
-    // Fix: track the last MS1 native ID ourselves and override precursor_id for each MS2.
-    let fix_thermo_precursor_refs = matches!(reader, MZReader::ThermoRaw(_));
-
-    let fh = BufWriter::with_capacity(
-        WRITER_BUF_SIZE,
-        fs::File::create(output)
-            .with_context(|| format!("Failed to create: {}", output.display()))?,
-    );
-    let mut writer = MzMLWriterType::new_with_index_and_compression(fh, true, compression);
-    writer.copy_metadata_from(&reader);
-    // Remove instrument configurations with unknown components that cause the writer to panic
-    for ic in writer.instrument_configurations.values_mut() {
-        ic.components
-            .retain(|c| c.component_type != mzdata::meta::ComponentType::Unknown);
-    }
-    writer
-        .instrument_configurations
-        .retain(|_, ic| !ic.components.is_empty());
-    writer.set_spectrum_count(total);
+    let mut writer = Writers::create(output, format, compression, total, Some(&mut reader))?;
 
     {
         // Reader thread pre-fetches batches; main thread peak-picks in parallel + writes.
@@ -567,23 +634,7 @@ fn convert_file(
             }
         });
 
-        let mut last_ms1_id = String::new();
-        for mut batch in rx {
-            if fix_thermo_precursor_refs {
-                for spectrum in &mut batch {
-                    if spectrum.description.ms_level == 1 {
-                        last_ms1_id = spectrum.description.id.clone();
-                    } else if spectrum.description.ms_level > 1 {
-                        for precursor in &mut spectrum.description.precursor {
-                            precursor.precursor_id = if last_ms1_id.is_empty() {
-                                None
-                            } else {
-                                Some(last_ms1_id.clone())
-                            };
-                        }
-                    }
-                }
-            }
+        for batch in rx {
             process_and_write_batch(batch, do_peak_picking, sn_threshold, &mut writer, pb)?;
         }
 
@@ -595,11 +646,11 @@ fn convert_file(
 }
 
 /// Peak-pick a batch in parallel via rayon, then write sequentially.
-fn process_and_write_batch<W: std::io::Write>(
+fn process_and_write_batch(
     batch: Vec<MultiLayerSpectrum>,
     do_peak_picking: bool,
     sn_threshold: f32,
-    writer: &mut MzMLWriterType<W>,
+    writer: &mut Writers,
     pb: &ProgressBar,
 ) -> Result<()> {
     let batch = if do_peak_picking {
@@ -643,6 +694,7 @@ fn main() -> Result<()> {
     let jobs = cli.jobs.unwrap_or(num_files).max(1);
     let do_peak_picking = !cli.no_peak_picking;
     let sn_threshold = cli.sn_threshold;
+    let format = cli.format;
     let output_dir = &cli.output_dir;
 
     let start = Instant::now();
@@ -689,6 +741,7 @@ fn main() -> Result<()> {
                     &output,
                     do_peak_picking,
                     sn_threshold,
+                    format,
                     compression,
                     &pb,
                 )?;
